@@ -1,520 +1,280 @@
-name: Build Samsung Galaxy A31 / A41 (ZarethKernel Rev4 - KSUN v1.1.1 & SuSFS)
+name: Build kyy-ksun-susfs Enforcing (Complete)
 
-'on':
+on:
   workflow_dispatch:
-    inputs:
-      target_device:
-        description: 'Target Device to Build'
-        required: true
-        type: choice
-        default: 'all'
-        options:
-          - 'all'
-          - 'a31'
-          - 'a41'
-      su_variant:
-        description: 'Root & SuSFS Variant'
-        required: true
-        type: choice
-        default: 'ksun_susfs'
-        options:
-          - 'ksun_susfs'
-          - 'ksun_nosusfs'
-          - 'vanilla'
-      selinux_mode:
-        description: 'SELinux Mode'
-        required: true
-        type: choice
-        default: 'both'
-        options:
-          - 'both'
-          - 'permissive'
-          - 'enforcing'
-      make_release:
-        description: 'Create/Update GitHub Release on Success'
-        required: false
-        type: boolean
-        default: true
-      release_tag:
-        description: 'Release Tag'
-        required: false
-        type: string
-        default: 'v1.0.0-Rev4'
-
-permissions:
-  contents: write
 
 jobs:
-  matrix_prep:
-    name: Setup Matrix
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-    steps:
-      - id: set-matrix
-        run: |
-          TARGET_DEV="${{ inputs.target_device }}"
-          SE_MODE="${{ inputs.selinux_mode }}"
-          python3 -c "
-          import json, os
-          devs = ['a31', 'a41'] if '$TARGET_DEV' == 'all' else ['$TARGET_DEV']
-          modes = ['permissive', 'enforcing'] if '$SE_MODE' == 'both' else ['$SE_MODE']
-          matrix = {'include': [{'device': d, 'selinux_mode': m} for d in devs for m in modes]}
-          print('Generated Matrix:', json.dumps(matrix))
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write('matrix=' + json.dumps(matrix) + '\n')
-          "
-
   build:
-    name: Build Samsung ${{ matrix.device }} (${{ matrix.selinux_mode }})
-    needs: matrix_prep
     runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.matrix_prep.outputs.matrix) }}
-
-    env:
-      KSU_OVERRIDE_VERSION: 12851
-      KSU_OVERRIDE_VERSION_TAG: v1.1.1
-      KSU_VERSION_OVERRIDE: 12851
-      KSU_VERSION_TAG_OVERRIDE: v1.1.1
     steps:
-      - name: Free Runner Disk Space
-        run: |
-          echo "=== Freeing disk space ==="
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune -a -f || true
-          df -h
-
-      - name: Checkout Kernel Source
+      - name: 1. Checkout Zareth Kernel Source (hpbzareth/SM-A315F)
         uses: actions/checkout@v4
         with:
+          repository: hpbzareth/SM-A315F
+          ref: main
           fetch-depth: 1
 
-      - name: Install Build Dependencies
+      - name: 2. Cache CCache & GCC Toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ccache
+            ~/gcc49
+          key: zareth-a31-kyy-v2-${{ github.sha }}
+          restore-keys: |
+            zareth-a31-kyy-v2-
+
+      - name: 3. Install Build Dependencies & Setup GCC 4.9
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev libelf-dev lz4 cpio kmod git curl \
-            zip unzip file python3 tar wget jq rsync xz-utils perl ccache \
-            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi libncurses5-dev xxd
+          sudo apt-get install -y bc bison build-essential ccache cpio curl flex git libelf-dev libncurses5-dev libssl-dev python2 python3 unzip wget zip gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          if [ ! -d "$HOME/gcc49/bin" ]; then
+            git clone --depth=1 --single-branch https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git ~/gcc49
+          fi
 
-      - name: Setup Swap Memory
+      - name: 4. Integrate KSUN v1.1.1 + SuSFS + Zero-KProbes Manual Hooks
         run: |
-          sudo swapoff -a || true
-          sudo fallocate -l 16G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=16384
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon /mnt/swapfile
-          free -h
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s v1.1.1
 
-      - name: Download Proton Clang 13
+          find KernelSU-Next/kernel -type f \( -name "*.c" -o -name "*.h" \) -exec \
+            sed -i 's|#include <linux/static_call.h>|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|g' {} +
+          python3 -c 'import glob, re; [open(p, "w").write(re.sub(r"\baccess_ok\(\s*([^,()]+(?:\([^()]*\)[^,()]*)*),\s*([^,()]+(?:\([^()]*\)[^,()]*)*)\)", r"access_ok(VERIFY_WRITE, \1, \2)", open(p).read())) for p in glob.glob("KernelSU-Next/kernel/**/*.[ch]", recursive=True)]'
+
+          if [ -f KernelSU-Next/kernel/supercall/dispatch.c ] && [ -f include/linux/susfs.h ]; then
+            if ! grep -q "susfs.h" KernelSU-Next/kernel/supercall/dispatch.c; then
+              sed -i '1i #ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif' KernelSU-Next/kernel/supercall/dispatch.c
+            fi
+          fi
+
+          python3 - << 'PYEOF'
+          def inject_hook(filepath, anchor, decl, call):
+              try:
+                  with open(filepath, "r") as f:
+                      content = f.read()
+                  if call.strip().split("(")[0] in content:
+                      return
+                  if anchor in content:
+                      content = content.replace(anchor, decl + "\n" + anchor, 1)
+                      idx = content.find(anchor)
+                      brace = content.find("{", idx)
+                      if brace != -1:
+                          content = content[:brace+1] + "\n" + call + content[brace+1:]
+                      with open(filepath, "w") as f:
+                          f.write(content)
+                      print(f"Injected hook into {filepath}")
+              except Exception as e:
+                  print(f"Skip {filepath}: {e}")
+
+          inject_hook(
+              "kernel/reboot.c",
+              "SYSCALL_DEFINE4(reboot,",
+              "#ifdef CONFIG_KSU\nextern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n#endif",
+              "#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif"
+          )
+
+          inject_hook(
+              "fs/exec.c",
+              "static int do_execveat_common(",
+              "#ifdef CONFIG_KSU\nextern bool ksu_execveat_hook __read_mostly;\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\nextern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n#endif",
+              "#ifdef CONFIG_KSU\n\tif (unlikely(ksu_execveat_hook))\n\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n\telse\n\t\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);\n#endif"
+          )
+
+          inject_hook(
+              "fs/open.c",
+              "SYSCALL_DEFINE4(faccessat,",
+              "#ifdef CONFIG_KSU\nextern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n#endif",
+              "#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif"
+          )
+
+          inject_hook(
+              "fs/read_write.c",
+              "ssize_t vfs_read(",
+              "#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);\n#endif",
+              "#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n#endif"
+          )
+
+          inject_hook(
+              "fs/stat.c",
+              "int vfs_statx(",
+              "#ifdef CONFIG_KSU\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n#endif",
+              "#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif"
+          )
+
+          inject_hook(
+              "drivers/input/input.c",
+              "void input_event(",
+              "#ifdef CONFIG_KSU\nextern bool ksu_input_hook __read_mostly;\nextern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n#endif",
+              "#ifdef CONFIG_KSU\n\tif (unlikely(ksu_input_hook))\n\t\tksu_handle_input_handle_event(&type, &code, &value);\n#endif"
+          )
+          PYEOF
+
+      - name: 5. Configure & Build Kernel (Enforcing + OverlayFS Mount + SuSFS + BBR)
         run: |
-          echo "=== Cloning Proton Clang 13 ==="
-          mkdir -p $HOME/toolchains
-          git clone --depth=1 https://github.com/kdrag0n/proton-clang.git $HOME/toolchains/proton-clang
-          echo "$HOME/toolchains/proton-clang/bin" >> $GITHUB_PATH
-          $HOME/toolchains/proton-clang/bin/clang --version
-          $HOME/toolchains/proton-clang/bin/aarch64-linux-gnu-as --version
+          export ARCH=arm64
+          export ANDROID_MAJOR_VERSION=r
+          export USE_CCACHE=1
+          export CCACHE_DIR="$HOME/.ccache"
+          ccache -M 5G
+          export PATH="$HOME/gcc49/bin:$(pwd)/toolchain/clang/host/linux-x86/clang-r383902/bin:$PATH"
 
-      - name: Setup SuSFS & KernelSU-Next
-        run: |
-          DEVICE="${{ matrix.device }}"
-          VARIANT="${{ inputs.su_variant }}"
-          echo "=== Setting up Root Variant: $VARIANT for $DEVICE ==="
+          CLANG_BIN="$(pwd)/toolchain/clang/host/linux-x86/clang-r383902/bin/clang"
+          if [ ! -x "$CLANG_BIN" ]; then
+            sudo apt-get install -y clang lld
+            CLANG_BIN="clang"
+          fi
 
-          if [ "$VARIANT" = "ksun_susfs" ]; then
-            echo "--- Integrating SuSFS 4.14 patches ---"
-            git clone --depth=1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu
-            cp -vf /tmp/susfs4ksu/kernel_patches/fs/* fs/
-            cp -vf /tmp/susfs4ksu/kernel_patches/include/linux/* include/linux/
-            sed -i 's/#define SUSFS_VERSION .*/#define SUSFS_VERSION "v2.2.0"/' include/linux/susfs.h
-            patch -p1 --fuzz=3 < /tmp/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch || true
-
-            echo "--- Integrating KernelSU-Next (pershoot next-susfs with in-tree SuSFS) ---"
-            git clone --depth=1 -b next-susfs https://github.com/pershoot/KernelSU-Next.git /tmp/KernelSU-Next
-
-            # Embed ksud magic binary from official v1.1.1 release
-            curl -LSs https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.1.1/ksud_magic-aarch64-linux-android.zip -o /tmp/ksud.zip
-            unzip -q /tmp/ksud.zip -d /tmp/ksud_extracted
-            find /tmp/ksud_extracted -name "ksud" -type f -exec cp -v {} /tmp/ksud \;
-            chmod +x /tmp/ksud
-            xxd -i /tmp/ksud | sed 's/_tmp_ksud_len/ksud_size/' | sed 's/unsigned char _tmp_ksud/const char ksud/' > /tmp/KernelSU-Next/kernel/embed_ksud.c
-
-            # Copy tree to drivers/kernelsu
-            rm -rf drivers/kernelsu
-            cp -r /tmp/KernelSU-Next/kernel drivers/kernelsu
-            grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
-            grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-
-            # Patch pkg_observer.c, core_hook.c, fdinfo.c for Linux 4.14
-            python3 scripts/patch_ksu_414.py
-
-          elif [ "$VARIANT" = "ksun_nosusfs" ]; then
-            echo "--- Integrating KernelSU-Next (Official v1.1.1 without SuSFS) ---"
-            git clone --depth=1 -b v1.1.1 https://github.com/KernelSU-Next/KernelSU-Next.git /tmp/KernelSU-Next
-
-            curl -LSs https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.1.1/ksud_magic-aarch64-linux-android.zip -o /tmp/ksud.zip
-            unzip -q /tmp/ksud.zip -d /tmp/ksud_extracted
-            find /tmp/ksud_extracted -name "ksud" -type f -exec cp -v {} /tmp/ksud \;
-            chmod +x /tmp/ksud
-            xxd -i /tmp/ksud | sed 's/_tmp_ksud_len/ksud_size/' | sed 's/unsigned char _tmp_ksud/const char ksud/' > /tmp/KernelSU-Next/kernel/embed_ksud.c
-
-            rm -rf drivers/kernelsu
-            cp -r /tmp/KernelSU-Next/kernel drivers/kernelsu
-            grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
-            grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-            python3 scripts/patch_ksu_414.py
+          if [ -f arch/arm64/configs/a31_defconfig ]; then
+            DEFCONFIG="a31_defconfig"
+          elif [ -f arch/arm64/configs/a31nsxx_defconfig ]; then
+            DEFCONFIG="a31nsxx_defconfig"
           else
-            echo "--- Vanilla mode selected: skipping root injection ---"
+            DEFCONFIG=$(ls arch/arm64/configs/*a31* | head -n 1 | xargs basename)
           fi
+          echo "Using defconfig: $DEFCONFIG"
 
-      - name: Configure Kernel Defconfig
+          make O=out ARCH=arm64 ANDROID_MAJOR_VERSION=r $DEFCONFIG
+          ./scripts/config --file out/.config \
+            --set-str CONFIG_LOCALVERSION "-kyy-ksun-susfs" \
+            -d CONFIG_DEBUG_INFO \
+            -d CONFIG_DEBUG_INFO_DWARF4 \
+            -d CONFIG_DEBUG_FS \
+            -d CONFIG_KALLSYMS_ALL \
+            -e CONFIG_SECURITY_SELINUX \
+            -d CONFIG_SECURITY_SELINUX_DEVELOP \
+            -e CONFIG_KSU \
+            -d CONFIG_KSU_KPROBES_HOOK \
+            -d CONFIG_KPROBES \
+            -d CONFIG_KPROBE_EVENTS \
+            -e CONFIG_OVERLAY_FS \
+            -e CONFIG_KSU_SUSFS \
+            -e CONFIG_KSU_SUSFS_SUS_PATH \
+            -e CONFIG_KSU_SUSFS_SUS_MOUNT \
+            -e CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
+            -e CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+            -e CONFIG_KSU_SUSFS_SUS_KSTAT \
+            -e CONFIG_KSU_SUSFS_TRY_UMOUNT \
+            -e CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
+            -e CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            -e CONFIG_KSU_SUSFS_ENABLE_LOG \
+            -e CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            -e CONFIG_KSU_SUSFS_SUS_MAP \
+            -e CONFIG_ZRAM \
+            -e CONFIG_CRYPTO_LZO \
+            -e CONFIG_ZSMALLOC \
+            -e CONFIG_CPU_FREQ_GOV_SCHEDUTIL \
+            -e CONFIG_SCHED_TUNE \
+            -e CONFIG_TCP_CONG_ADVANCED \
+            -e CONFIG_TCP_CONG_BBR \
+            -e CONFIG_DEFAULT_BBR \
+            --set-str CONFIG_DEFAULT_TCP_CONG "bbr" \
+            -e CONFIG_WQ_POWER_EFFICIENT_DEFAULT \
+            -e CONFIG_PM_AUTOSLEEP \
+            -d CONFIG_UH \
+            -d CONFIG_RKP \
+            -d CONFIG_KDP \
+            -d CONFIG_SECURITY_DEFEX \
+            -d CONFIG_PROCA \
+            -d CONFIG_FIVE
+
+          make O=out ARCH=arm64 ANDROID_MAJOR_VERSION=r olddefconfig
+          make -j$(nproc) O=out ARCH=arm64 ANDROID_MAJOR_VERSION=r CC="ccache $CLANG_BIN" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$HOME/gcc49/bin/aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-gnueabi- KCFLAGS=-w CONFIG_SECTION_MISMATCH_WARN_ONLY=y
+
+      - name: 6. Package AnyKernel3 (kyy-ksun-susfs.zip) & Official Manager APK
         run: |
-          DEVICE="${{ matrix.device }}"
-          VARIANT="${{ inputs.su_variant }}"
-          DEFCONFIG="${DEVICE}_defconfig"
-
-          echo "Target defconfig: $DEFCONFIG"
-          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
-            echo "::error::Defconfig arch/arm64/configs/$DEFCONFIG not found!"
-            exit 1
-          fi
-
-          make O=out ARCH=arm64 CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- $DEFCONFIG
-
-          # Strip Knox and security tripwires that break custom kernels
-          for c in UH RUSTUH_RKP RUSTUH_KDP RKP RKP_KDP RKP_CFP DEFEX SECURITY_DEFEX TIMA INTEGRITY KNOX_KAP SECURITY_SELINUX_ALWAYS_ENFORCE LTO LTO_CLANG CC_STACKPROTECTOR_STRONG; do
-            scripts/config --file out/.config -d $c || true
-          done
-          scripts/config --file out/.config -e LTO_NONE || true
-          scripts/config --file out/.config -e CC_STACKPROTECTOR_NONE || true
-
-          # Relax strict module RWX for runtime hooking compatibility
-          scripts/config --file out/.config -d STRICT_MODULE_RWX || true
-
-          # Configure Official Zareth Kernel Branding
-          scripts/config --file out/.config --set-str LOCALVERSION " ZarethKernel" || true
-          scripts/config --file out/.config -d LOCALVERSION_AUTO || true
-
-          # Size Optimization: -Os ensures Image.gz-dtb stays compact (~14.5MB) fitting 32MB boot partition
-          scripts/config --file out/.config -d CC_OPTIMIZE_FOR_PERFORMANCE || true
-          scripts/config --file out/.config -e CC_OPTIMIZE_FOR_SIZE || true
-          scripts/config --file out/.config -d DEBUG_INFO || true
-          scripts/config --file out/.config -d PAGE_OWNER || true
-          scripts/config --file out/.config -d SLUB_DEBUG || true
-          scripts/config --file out/.config -e STRIP_ASM_SYMS || true
-
-          # KernelSU-Next Legacy Manual Hook Configuration (Zero KProbes)
-          scripts/config --file out/.config -e KSU || true
-          scripts/config --file out/.config -e KSU_MANUAL_HOOK || true
-          scripts/config --file out/.config -d KSU_KPROBES_HOOK || true
-          scripts/config --file out/.config -d KSU_SYSCALL_TABLE_HOOK || true
-
-          # Samsung SDP Data Encryption for OneUI 8 (UN1CA) & Stock
-          scripts/config --file out/.config -e SDP || true
-          scripts/config --file out/.config -e FSCRYPT_SDP || true
-          scripts/config --file out/.config -e FS_ENCRYPTION_INLINE_CRYPT || true
-
-          # SELinux Configuration (Permissive vs Enforcing)
-          SELINUX_MODE="${{ matrix.selinux_mode }}"
-          if [ "$SELINUX_MODE" = "permissive" ]; then
-            echo "--- Configuring Permissive SELinux ---"
-            scripts/config --file out/.config -e ALWAYS_PERMISSIVE || true
-            scripts/config --file out/.config -d SECURITY_SELINUX_ALWAYS_ENFORCE || true
-            scripts/config --file out/.config -e SECURITY_SELINUX_DEVELOP || true
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          if [ -f out/arch/arm64/boot/Image.gz-dtb ]; then
+            cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          elif [ -f out/arch/arm64/boot/Image.gz ]; then
+            cp out/arch/arm64/boot/Image.gz AnyKernel3/
           else
-            echo "--- Configuring Enforcing SELinux ---"
-            scripts/config --file out/.config -d ALWAYS_PERMISSIVE || true
-            scripts/config --file out/.config -d SECURITY_SELINUX_ALWAYS_ENFORCE || true
-            scripts/config --file out/.config -e SECURITY_SELINUX_DEVELOP || true
+            cp out/arch/arm64/boot/Image AnyKernel3/
           fi
 
-          # === Mitrinket Safe Performance & Hardware Optimizations ===
-          echo "--- Applying Mitrinket Hardware Optimizations (RAM, CPU, Touch, Battery, Deep Sleep) ---"
+          curl -fL "https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.1.1/ksud-aarch64-linux-android" -o AnyKernel3/ksud || \
+          curl -fL "https://github.com/KernelSU-Next/KernelSU-Next/releases/latest/download/ksud-aarch64-linux-android" -o AnyKernel3/ksud
+          chmod 755 AnyKernel3/ksud
 
-          # 1. RAM Optimization & Memory Reclaim
-          scripts/config --file out/.config -e ZRAM || true
-          scripts/config --file out/.config -e ZRAM_WRITEBACK || true
-          scripts/config --file out/.config -e ZSMALLOC || true
-          scripts/config --file out/.config -d ZSMALLOC_STAT || true
-          scripts/config --file out/.config -e CRYPTO_LZO || true
-          scripts/config --file out/.config -e CRYPTO_LZ4 || true
-          scripts/config --file out/.config -e CRYPTO_ZSTD || true
-          scripts/config --file out/.config -e PROCESS_RECLAIM || true
-          scripts/config --file out/.config -e VMPRESSURE || true
+          curl -fL "https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.1.1/KernelSU_Next_v1.1.1_12851-release.apk" -o KernelSU_Next_v1.1.1_Manager.apk || true
 
-          # 2. CPU & Touch Responsiveness (SchedTune & Schedutil)
-          scripts/config --file out/.config -e SCHED_TUNE || true
-          scripts/config --file out/.config -e CPU_FREQ_GOV_SCHEDUTIL || true
-          scripts/config --file out/.config -e CPU_FREQ_DEFAULT_GOV_SCHEDUTIL || true
+          cat << 'EOF' > AnyKernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
 
-          # 3. Google BBR TCP Congestion Control (Low latency, smoother Wi-Fi / LTE)
-          scripts/config --file out/.config -e TCP_CONG_ADVANCED || true
-          scripts/config --file out/.config -e TCP_CONG_BBR || true
-          scripts/config --file out/.config --set-str DEFAULT_TCP_CONG "bbr" || true
+          ### AnyKernel setup
+          # global properties
+          properties() { '
+          kernel.string=kyy-ksun-susfs (Enforcing) for SM-A31
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a31
+          device.name2=a31nsxx
+          device.name3=sm-a315g
+          device.name4=sm-a315f
+          device.name5=sm-a315n
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
 
-          # 4. Instant Deep Sleep & Battery Life (Pin khỏe)
-          scripts/config --file out/.config -e PM_AUTOSLEEP || true
-          scripts/config --file out/.config -e PM_WAKELOCKS || true
-          scripts/config --file out/.config -e WQ_POWER_EFFICIENT_DEFAULT || true
-          scripts/config --file out/.config -e CPU_IDLE || true
-          scripts/config --file out/.config -e CPU_IDLE_GOV_MENU || true
+          ### AnyKernel install
+          ## boot files attributes
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
 
-          # 5. Storage / SSD / Flash Fast I/O Schedulers
-          scripts/config --file out/.config -e MQ_IOSCHED_DEADLINE || true
-          scripts/config --file out/.config -e MQ_IOSCHED_KYBER || true
-          scripts/config --file out/.config -e IOSCHED_BFQ || true
-          scripts/config --file out/.config -e IOSCHED_DEADLINE || true
+          # boot shell variables
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
 
-          if [ "$VARIANT" = "ksun_susfs" ]; then
-            # Enable KSU with Manual Hooks (No KProbes on MT6768 4.14)
-            scripts/config --file out/.config \
-              -e KSU \
-              -d KPROBES \
-              -e HAVE_KPROBES \
-              -d KPROBE_EVENTS \
-              -d KSU_KPROBES_HOOK \
-              -d KSU_ALLOWLIST_WORKAROUND \
-              -e OVERLAY_FS
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
 
-            # Enable SuSFS
-            scripts/config --file out/.config -e KSU_SUSFS \
-              -e KSU_SUSFS_SUS_PATH \
-              -e KSU_SUSFS_SUS_MOUNT \
-              -e KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
-              -e KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
-              -e KSU_SUSFS_SUS_KSTAT \
-              -e KSU_SUSFS_TRY_UMOUNT \
-              -e KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
-              -e KSU_SUSFS_SPOOF_UNAME \
-              -e KSU_SUSFS_ENABLE_LOG \
-              -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-              -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-              -e KSU_SUSFS_OPEN_REDIRECT \
-              -d KSU_SUSFS_SUS_SU || true
+          # boot install
+          dump_boot; # use split_boot to skip ramdisk unpack, e.g. for devices with init_boot ramdisk
 
-          elif [ "$VARIANT" = "ksun_nosusfs" ]; then
-            scripts/config --file out/.config \
-              -e KSU \
-              -d KPROBES \
-              -e HAVE_KPROBES \
-              -d KPROBE_EVENTS \
-              -d KSU_KPROBES_HOOK \
-              -d KSU_ALLOWLIST_WORKAROUND \
-              -e OVERLAY_FS
+          write_boot; # use flash_boot to skip ramdisk repack, e.g. for devices with init_boot ramdisk
+          ## end boot install
+
+          # Auto-update /data/adb/ksud with official v1.1.1 and disable ZRAM cleanly on boot
+          mount /data 2>/dev/null
+          if [ -d /data/adb ]; then
+            ui_print "- Updating /data/adb/ksud to official v1.1.1..."
+            mkdir -p /data/adb/ksu/bin 2>/dev/null
+            cp -f $home/ksud /data/adb/ksud 2>/dev/null
+            cp -f $home/ksud /data/adb/ksu/bin/ksud 2>/dev/null
+            chmod 755 /data/adb/ksud /data/adb/ksu/bin/ksud 2>/dev/null
+            chown 0:0 /data/adb/ksud /data/adb/ksu/bin/ksud 2>/dev/null
+            chcon u:object_r:ksud_exec:s0 /data/adb/ksud 2>/dev/null || chcon u:object_r:system_file:s0 /data/adb/ksud 2>/dev/null
+            chcon u:object_r:ksud_exec:s0 /data/adb/ksu/bin/ksud 2>/dev/null || chcon u:object_r:system_file:s0 /data/adb/ksu/bin/ksud 2>/dev/null
+            rm -f /data/adb/ksud.sock /data/adb/ksu/ksud.sock 2>/dev/null
+            # Reset Zygisk Next crash lock to recover daemon
+            rm -f /data/adb/zygisksu/.abort_msg /data/adb/zygisksu/hook_status 2>/dev/null
+            # Disable crashing zygisk_vector to prevent system_server crash loop
+            if [ -d /data/adb/modules/zygisk_vector ]; then
+              ui_print "- Disabling zygisk_vector to prevent system_server crash loop..."
+              touch /data/adb/modules/zygisk_vector/disable 2>/dev/null
+            fi
+            # Configure boot service to disable ZRAM (protects eMMC lifespan)
+            mkdir -p /data/adb/service.d 2>/dev/null
+            printf '#!/system/bin/sh\nwhile [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done\nswapoff /dev/block/zram0 2>/dev/null\necho 1 > /sys/block/zram0/reset 2>/dev/null\necho 0 > /sys/block/zram0/disksize 2>/dev/null\nsysctl -w vm.swappiness=0 2>/dev/null\n' > /data/adb/service.d/99-zram.sh 2>/dev/null
+            chmod 755 /data/adb/service.d/99-zram.sh 2>/dev/null
           fi
+          EOF
 
-          # Apply olddefconfig non-interactively
-          make O=out ARCH=arm64 CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- olddefconfig
+          cd AnyKernel3
+          zip -r9 ../kyy-ksun-susfs.zip * -x .git README.md *placeholder
 
-          echo "=== Verified Config Settings ==="
-          grep -E "CONFIG_LOCALVERSION|CONFIG_KSU|CONFIG_SUSFS|CONFIG_SDP|CONFIG_FSCRYPT_SDP|CONFIG_ALWAYS_PERMISSIVE|CONFIG_TCP_CONG_BBR|CONFIG_PM_AUTOSLEEP|CONFIG_KPROBE" out/.config || true
-
-      - name: Compile Kernel
-        shell: bash
-        run: |
-          echo "=== Starting Kernel Compilation with Proton Clang ==="
-          make -j$(nproc) O=out ARCH=arm64 CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            KCFLAGS="-w" Image.gz dtbs 2>&1 | tee build.log
-
-          if [ ! -f "out/arch/arm64/boot/Image.gz" ]; then
-            echo "::error::Image.gz build failed!"
-            exit 1
-          fi
-
-      - name: Append Device Tree Blob
-        run: |
-          echo "=== Preparing Image.gz-dtb ==="
-          DTB_PATH="out/arch/arm64/boot/dts/mediatek/mt6768.dtb"
-          if [ -f "$DTB_PATH" ] && [ -f "out/arch/arm64/boot/Image.gz" ]; then
-            cat out/arch/arm64/boot/Image.gz "$DTB_PATH" > out/arch/arm64/boot/Image.gz-dtb
-            echo "Successfully appended mt6768.dtb to Image.gz."
-          elif [ -f "out/arch/arm64/boot/Image.gz" ]; then
-            cp out/arch/arm64/boot/Image.gz out/arch/arm64/boot/Image.gz-dtb
-            echo "Copied Image.gz as Image.gz-dtb."
-          fi
-          ls -lh out/arch/arm64/boot/
-
-      - name: Package with AnyKernel3
-        id: package
-        run: |
-          DEVICE="${{ matrix.device }}"
-          UPPER_DEV=$(echo "$DEVICE" | tr '[:lower:]' '[:upper:]')
-          BUILD_DATE=$(date "+%Y%m%d-%H%M")
-          mkdir -p $GITHUB_WORKSPACE/staging
-          cd $GITHUB_WORKSPACE/staging
-
-          echo "Cloning AnyKernel3 template..."
-          git clone --depth=1 https://github.com/Edhic1/AnyKernel3.git -b Samsung_A31 anykernel
-          cd anykernel
-          rm -rf .git README.md
-
-          # Create Mitrinket ASCII Cat Banner
-          cat << 'BANNER_EOF' | sed 's/^          //' > banner
-          ⠀⠀⠀⠀⠀⠀⠀_                        
-          ⠀⠀⠀⠀⠀⠀⠀\`*-.                    
-          ⠀⠀⠀⠀⠀⠀⠀⠀)  _`-.                 
-          ⠀⠀⠀⠀⠀⠀⠀.  : `. .                
-          ⠀⠀⠀⠀⠀⠀⠀: _   '  \               
-          ⠀⠀⠀⠀⠀⠀⠀; *` _.   `*-._          
-          ⠀⠀⠀⠀⠀⠀⠀`-.-'          `-.       
-          ⠀⠀⠀⠀⠀⠀⠀⠀⠀;       `       `.     
-          ⠀⠀⠀⠀⠀⠀⠀⠀⠀:.       .        \    
-          ⠀⠀⠀⠀⠀⠀⠀⠀⠀. \  .   :   .-'   .   
-          ⠀⠀⠀⠀⠀⠀⠀⠀⠀'  `+.;  ;  '      :   
-          ⠀⠀⠀⠀⠀⠀⠀⠀⠀:  '  |    ;       ;-. 
-          ⠀⠀⠀⠀⠀⠀⠀⠀⠀; '   : :`-:     _.`* ;
-          ⠀⠀⠀⠀⠀⠀.*' /  .*' ; .*`- +'  `*' 
-          ⠀⠀⠀⠀⠀⠀`*-*   `*-*  `*-*'
-
-          SM-A315F/G Kernel by Zareth
-          BANNER_EOF
-
-          SELINUX_MODE="${{ matrix.selinux_mode }}"
-          SELINUX_CAP=$(echo "$SELINUX_MODE" | awk '{print toupper(substr($0,1,1)) tolower(substr($0,2))}')
-
-          # Fix AnyKernel3 device check and dynamic block detection
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/' anykernel.sh
-          sed -i 's|BLOCK=/dev/block/by-name/boot;|BLOCK=boot;|' anykernel.sh
-          sed -i "s/kernel.string=.*/kernel.string=SM-${UPPER_DEV} ZarethKernel (${SELINUX_CAP}) - KSUN v1.1.1 & SuSFS v2.2.0/" anykernel.sh
-
-          # Fix Samsung recovery metadata & partition locking (strip #FLASHAFTERUPDATEV2 and metadata references)
-          echo "# Dummy file; update-binary is a shell script." > META-INF/com/google/android/updater-script
-          sed -i 's|for mount in /cache /data /metadata /persist; do|for mount in /cache; do|' META-INF/com/google/android/update-binary
-          sed -i 's|/metadata||g' META-INF/com/google/android/update-binary
-
-          # Bundle official ksud v1.1.1 binary and auto-update /data/adb/ksud on flash
-          if [ -f /tmp/ksud ]; then
-            cp -vf /tmp/ksud ./ksud
-            echo "" >> anykernel.sh
-            echo "# Auto-update /data/adb/ksud with official v1.1.1 and tune ZRAM to lzo-rle" >> anykernel.sh
-            echo "mount /data 2>/dev/null" >> anykernel.sh
-            echo "if [ -d /data/adb ]; then" >> anykernel.sh
-            echo "  ui_print \"- Updating /data/adb/ksud to official v1.1.1...\"" >> anykernel.sh
-            echo "  cp -f \$home/ksud /data/adb/ksud 2>/dev/null" >> anykernel.sh
-            echo "  chmod 755 /data/adb/ksud 2>/dev/null" >> anykernel.sh
-            echo "  chown 0:0 /data/adb/ksud 2>/dev/null" >> anykernel.sh
-            echo "  chcon u:object_r:ksud_exec:s0 /data/adb/ksud 2>/dev/null || chcon u:object_r:system_file:s0 /data/adb/ksud 2>/dev/null" >> anykernel.sh
-            echo "  rm -f /data/adb/ksud.sock /data/adb/ksu/ksud.sock 2>/dev/null" >> anykernel.sh
-            echo "  # Reset Zygisk Next crash lock to recover daemon" >> anykernel.sh
-            echo "  rm -f /data/adb/zygisksu/.abort_msg /data/adb/zygisksu/hook_status 2>/dev/null" >> anykernel.sh
-            echo "  # Disable crashing zygisk_vector to prevent system_server bootloop" >> anykernel.sh
-            echo "  if [ -d /data/adb/modules/zygisk_vector ]; then" >> anykernel.sh
-            echo "    ui_print \"- Disabling zygisk_vector to prevent system_server crash loop...\"" >> anykernel.sh
-            echo "    touch /data/adb/modules/zygisk_vector/disable 2>/dev/null" >> anykernel.sh
-            echo "  fi" >> anykernel.sh
-            echo "  # Configure boot service for ZRAM lzo-rle compression" >> anykernel.sh
-            echo "  mkdir -p /data/adb/service.d 2>/dev/null" >> anykernel.sh
-            echo "  echo '#!/system/bin/sh' > /data/adb/service.d/99-zram.sh 2>/dev/null" >> anykernel.sh
-            echo "  echo 'echo lzo-rle > /sys/block/zram0/comp_algorithm 2>/dev/null' >> /data/adb/service.d/99-zram.sh 2>/dev/null" >> anykernel.sh
-            echo "  chmod 755 /data/adb/service.d/99-zram.sh 2>/dev/null" >> anykernel.sh
-            echo "fi" >> anykernel.sh
-          fi
-
-          cp -v $GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz-dtb .
-          cp -v $GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz .
-
-          ZIP_NAME="SM-${UPPER_DEV}-ZarethKernel-Rev4-${SELINUX_CAP}-SuSFS.zip"
-
-          zip -r9 "$GITHUB_WORKSPACE/staging/$ZIP_NAME" * -x *placeholder
-          echo "Created flashable zip: $ZIP_NAME"
-
-          cd $GITHUB_WORKSPACE/staging
-
-          # Download official KernelSU-Next Manager APKs for v1.1.1
-          curl -LSs https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.1.1/KernelSU_Next_v1.1.1_12851-release.apk -o "$GITHUB_WORKSPACE/staging/KernelSU_Next_v1.1.1_12851-release.apk"
-          curl -LSs https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.1.1/KernelSU_Next_v1.1.1-spoofed_12851-release.apk -o "$GITHUB_WORKSPACE/staging/KernelSU_Next_v1.1.1-spoofed_12851-release.apk" || true
-          curl -LSs https://github.com/bmax121/APatch/releases/download/11282/APatch_11282_e8e4651_HEAD-release-signed.apk -o "$GITHUB_WORKSPACE/staging/APatch_11282_release.apk" || true
-
-          echo "zip_name=$ZIP_NAME" >> $GITHUB_OUTPUT
-          ls -lh $GITHUB_WORKSPACE/staging/
-
-      - name: Upload Artifacts
-        if: always()
+      - name: 7. Upload Flashable Zip & Manager APK
         uses: actions/upload-artifact@v4
         with:
-          name: Samsung-${{ matrix.device }}-${{ matrix.selinux_mode }}-Kernel-${{ github.run_number }}
+          name: kyy-ksun-susfs
           path: |
-            staging/*.zip
-            staging/*.apk
-            out/arch/arm64/boot/Image*
-            out/.config
-            build.log
-          include-hidden-files: true
-
-  release:
-    name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    if: inputs.make_release == true && success()
-    steps:
-      - name: Download All Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: all_artifacts
-          merge-multiple: true
-
-      - name: Prepare Release Assets & Notes
-        run: |
-          mkdir -p release_assets
-          find all_artifacts -type f \( -name "*.zip" -o -name "*.apk" \) -exec cp -v {} release_assets/ \;
-          cd release_assets
-          sha256sum *.zip *.apk > sha256sums.txt
-          cat sha256sums.txt
-          ls -lh
-
-          cat << 'END_NOTES' > release_notes.md
-          ## ⚡ Samsung Galaxy A31 (SM-A315F) & A41 (SM-A415F) - Revision 4 (Rev4) Stable
-
-          ### 📱 Kernel & Device Details
-          - **Kernel Name (uname):** `4.14.186 ZarethKernel`
-          - **Target Devices:** Samsung Galaxy A31 (`SM-A315F/G`) & Samsung Galaxy A41 (`SM-A415F`)
-          - **Chipset:** MediaTek Helio P65 (`MT6768`)
-          - **Root Engine:** KernelSU-Next **v1.1.1 LTS** (Protocol `12851`) + embedded official `ksud` v1.1.1 ELF
-          - **Stealth & Anti-Detection:** SuSFS v2.2.0 (kernel-level inline hooks, mount hiding, try_umount)
-          - **SELinux Modes:** Both **Permissive** and **Enforcing** packages provided
-          - **Hook Mode:** Zero KProbes Manual Inline Hooks (100% stability, no kernel crash loops)
-          - **ZRAM Compression:** Tuned to `lzo-rle` for optimal throughput and low CPU overhead on MT6768
-          - **Performance & Battery:** Schedutil governor tuning, SchedTune, Google BBR TCP congestion control, Power-efficient workqueues, Deep sleep autosleep
-
-          ### 📦 Included Packages
-          - `SM-A31-ZarethKernel-Rev4-Permissive-SuSFS.zip` - Galaxy A31 (SELinux Permissive)
-          - `SM-A31-ZarethKernel-Rev4-Enforcing-SuSFS.zip` - Galaxy A31 (SELinux Enforcing)
-          - `SM-A41-ZarethKernel-Rev4-Permissive-SuSFS.zip` - Galaxy A41 (SELinux Permissive)
-          - `SM-A41-ZarethKernel-Rev4-Enforcing-SuSFS.zip` - Galaxy A41 (SELinux Enforcing)
-          - `KernelSU_Next_v1.1.1_12851-release.apk` - Official KernelSU-Next Manager v1.1.1
-          - `KernelSU_Next_v1.1.1-spoofed_12851-release.apk` - Official Spoofed Manager v1.1.1
-          - `APatch_11282_release.apk` - APatch Manager
-          - `sha256sums.txt` - Complete SHA256 integrity checksums
-
-          ### 💡 Installation Instructions
-          1. Flash your device-specific zip (`Permissive` or `Enforcing`) via TWRP / OrangeFox or Kernel Flasher.
-          2. Enjoy the Mitrinket ASCII cat welcome banner in recovery!
-          3. Reboot to system.
-          4. Install `KernelSU_Next_v1.1.1_12851-release.apk` (or the spoofed APK).
-          5. Verify KernelSU-Next status: **Working** (Protocol `12851`) & SuSFS: **v2.2.0**!
-          END_NOTES
-          sed -i 's/^          //' release_notes.md
-
-      - name: Create / Update GitHub Release
-        continue-on-error: true
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          name: 'Samsung Galaxy A31 / A41 Revision 4 (ZarethKernel)'
-          prerelease: false
-          body_path: release_assets/release_notes.md
-          files: |
-            release_assets/*.zip
-            release_assets/*.apk
-            release_assets/*.txt
+            kyy-ksun-susfs.zip
+            KernelSU_Next_v1.1.1_Manager.apk
