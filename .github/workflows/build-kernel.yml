@@ -7,11 +7,12 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: 1. Checkout Zareth Kernel Source (hpbzareth/SM-A315F)
+      - name: 1. Checkout Zareth Kernel Source + Submodules (hpbzareth/SM-A315F)
         uses: actions/checkout@v4
         with:
           repository: hpbzareth/SM-A315F
           ref: main
+          submodules: recursive
           fetch-depth: 1
 
       - name: 2. Cache CCache & GCC Toolchain
@@ -20,9 +21,9 @@ jobs:
           path: |
             ~/.ccache
             ~/gcc49
-          key: zareth-a31-native-v1-${{ github.sha }}
+          key: zareth-a31-native-v2-${{ github.sha }}
           restore-keys: |
-            zareth-a31-native-v1-
+            zareth-a31-native-v2-
 
       - name: 3. Install Build Dependencies & Setup GCC 4.9
         run: |
@@ -32,9 +33,18 @@ jobs:
             git clone --depth=1 --single-branch https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git ~/gcc49
           fi
 
-      - name: 4. Sync Official KSUN v1.0.5 Manager APK & V2 Signature
+      - name: 4. Verify drivers/kernelsu & Sync Official KSUN v1.0.5 Manager Signature
         run: |
-          # Unduh APK Manager resmi v1.0.5 via GitHub Releases API (anti-404)
+          # Fallback jika submodule KernelSU-Next di repo sumber kosong/broken symlink
+          if [ ! -f drivers/kernelsu/Kconfig ]; then
+            echo "Submodule kosong, mengunduh KernelSU-Next v1.0.5..."
+            rm -rf drivers/kernelsu KernelSU-Next
+            git clone --depth=1 --branch v1.0.5 https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+            mkdir -p drivers/kernelsu
+            cp -r KernelSU-Next/kernel/* drivers/kernelsu/
+          fi
+
+          # Unduh APK Manager resmi v1.0.5 via GitHub Releases API
           APK_URL=$(curl -s "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/tags/v1.0.5" | jq -r '.assets[] | select(.name | endswith("-release.apk") and (contains("spoofed") | not)) | .browser_download_url' | head -n 1)
           if [ -z "$APK_URL" ] || [ "$APK_URL" = "null" ]; then
             APK_URL="https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.0.5/KernelSU_Next_v1.0.5_12430-release.apk"
@@ -42,7 +52,7 @@ jobs:
           echo "Downloading Manager APK: $APK_URL"
           curl -fL "$APK_URL" -o KernelSU_Next_v1.0.5_Manager.apk
 
-          # Ekstrak ukuran & hash sertifikat V2 dari APK dan pastikan cocok dengan drivers/kernelsu
+          # Sinkronkan ukuran & hash sertifikat V2 dari APK ke drivers/kernelsu
           python3 - << 'PYEOF'
           import struct, hashlib, re, glob
 
@@ -166,7 +176,6 @@ jobs:
             cp out/arch/arm64/boot/Image AnyKernel3/
           fi
 
-          # Ekstrak ksud bawaan dari APK v1.0.5 jika tersedia
           KSUD_ENTRY=$(unzip -Z1 KernelSU_Next_v1.0.5_Manager.apk | grep -E 'arm64.*ksud' | head -n 1 || true)
           if [ -n "$KSUD_ENTRY" ]; then
             unzip -p KernelSU_Next_v1.0.5_Manager.apk "$KSUD_ENTRY" > AnyKernel3/ksud
