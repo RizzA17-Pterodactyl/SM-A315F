@@ -20,9 +20,9 @@ jobs:
           path: |
             ~/.ccache
             ~/gcc49
-          key: zareth-a31-kyy-v6-${{ github.sha }}
+          key: zareth-a31-kyy-v7-${{ github.sha }}
           restore-keys: |
-            zareth-a31-kyy-v6-
+            zareth-a31-kyy-v7-
 
       - name: 3. Install Build Dependencies & Setup GCC 4.9
         run: |
@@ -32,8 +32,14 @@ jobs:
             git clone --depth=1 --single-branch https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git ~/gcc49
           fi
 
-      - name: 4. Integrate KSUN v1.1.1 (Zero-KProbes Kconfig) + SuSFS + Manual Hooks
+      - name: 4. Integrate KSUN v1.1.1 (Clean Kconfig) + SuSFS + Manual Hooks
         run: |
+          # Simpan definisi Kconfig SuSFS dari source Zareth sebelum mengganti drivers/kernelsu
+          rm -f /tmp/susfs_kconfig.txt
+          if [ -f drivers/kernelsu/Kconfig ] && grep -q "KSU_SUSFS" drivers/kernelsu/Kconfig; then
+            awk '/config KSU_SUSFS/,0' drivers/kernelsu/Kconfig > /tmp/susfs_kconfig.txt
+          fi
+
           # Bersihkan semua jejak KernelSU lama
           rm -rf KernelSU KernelSU-Next drivers/kernelsu drivers/staging/kernelsu
           sed -i '/kernelsu/d' drivers/Makefile drivers/staging/Makefile 2>/dev/null || true
@@ -47,14 +53,17 @@ jobs:
           mkdir -p drivers/kernelsu
           cp -r KernelSU-Next/kernel/* drivers/kernelsu/
 
-          # Hapus dependensi KPROBES di Kconfig agar CONFIG_KSU=y tidak ter-reset saat KPROBES=n
-          sed -i '/KPROBES/d' drivers/kernelsu/Kconfig
-          sed -i 's/default n/default y/g' drivers/kernelsu/Kconfig
+          # Hapus HANYA depends on KPROBES agar tidak terjadi circular dependency
+          sed -i '/depends on KPROBES/d' drivers/kernelsu/Kconfig
 
-          # Daftarkan ke drivers/Makefile & drivers/Kconfig serta paksa build kernelsu.o
+          # Sisipkan kembali definisi Kconfig SuSFS dari Zareth sebelum endmenu
+          if [ -s /tmp/susfs_kconfig.txt ] && ! grep -q "KSU_SUSFS" drivers/kernelsu/Kconfig; then
+            sed -i '/endmenu/e cat /tmp/susfs_kconfig.txt' drivers/kernelsu/Kconfig
+          fi
+
+          # Daftarkan ke drivers/Makefile & drivers/Kconfig
           printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
           printf '\nsource "drivers/kernelsu/Kconfig"\n' >> drivers/Kconfig
-          sed -i 's/obj-\$(CONFIG_KSU)/obj-y/g' drivers/kernelsu/Makefile
 
           # Kompatibilitas API kernel 4.14 (access_ok 3-argumen & static_call)
           find drivers/kernelsu -type f \( -name "*.c" -o -name "*.h" \) -exec \
@@ -165,6 +174,7 @@ jobs:
             -e CONFIG_SECURITY_SELINUX \
             -d CONFIG_SECURITY_SELINUX_DEVELOP \
             -e CONFIG_KSU \
+            -d CONFIG_KSU_KPROBES_HOOK \
             -d CONFIG_KPROBES \
             -d CONFIG_KPROBE_EVENTS \
             -e CONFIG_OVERLAY_FS \
