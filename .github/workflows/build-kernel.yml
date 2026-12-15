@@ -104,8 +104,14 @@ jobs:
           # manager, so the manager never gets version/status from the kernel.
           # kernel/sys.c from tag v1.0.0-Rev3 (manager worked) is byte-identical to
           # Rev4's sys.c with that block removed.
-          git fetch --depth=1 origin tag v1.0.0-Rev3
-          git show v1.0.0-Rev3:kernel/sys.c > /tmp/sys_rev3.c
+          # The tag lives in the upstream repo hpbzareth/SM-A315F, not necessarily in this one.
+          UP=https://github.com/hpbzareth/SM-A315F
+          if git fetch --depth=1 "$UP.git" refs/tags/v1.0.0-Rev3:refs/tags/v1.0.0-Rev3; then
+            git show v1.0.0-Rev3:kernel/sys.c > /tmp/sys_rev3.c
+          else
+            echo "git fetch failed, falling back to raw download"
+            curl -fLSs "https://raw.githubusercontent.com/hpbzareth/SM-A315F/v1.0.0-Rev3/kernel/sys.c" -o /tmp/sys_rev3.c
+          fi
           test -s /tmp/sys_rev3.c || { echo "::error::Rev3 kernel/sys.c is empty/missing"; exit 1; }
           git diff --no-index --stat kernel/sys.c /tmp/sys_rev3.c || true
           cp -f /tmp/sys_rev3.c kernel/sys.c
