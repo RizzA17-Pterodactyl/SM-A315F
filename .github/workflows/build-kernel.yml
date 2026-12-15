@@ -210,6 +210,15 @@ jobs:
             echo "--- Vanilla mode selected: skipping root injection ---"
           fi
 
+      - name: Show KernelSU manager signature settings (diagnostic)
+        if: inputs.su_variant != 'vanilla'
+        continue-on-error: true
+        run: |
+          echo "=== Expected manager signature (size/hash) in drivers/kernelsu ==="
+          grep -rn -i -E "expected_size|expected_hash|EXPECTED_|ksu_expected|manager_sign" drivers/kernelsu --include=*.h --include=*.c | head -60 || true
+          echo "=== manager_sign.h (if present) ==="
+          cat drivers/kernelsu/manager_sign.h 2>/dev/null || echo "(no manager_sign.h)"
+
       - name: Configure Kernel Defconfig
         run: |
           DEVICE="${{ matrix.device }}"
