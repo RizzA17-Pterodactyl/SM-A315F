@@ -20,9 +20,9 @@ jobs:
           path: |
             ~/.ccache
             ~/gcc49
-          key: zareth-a31-best-v2-${{ github.sha }}
+          key: zareth-a31-best-v3-${{ github.sha }}
           restore-keys: |
-            zareth-a31-best-v2-
+            zareth-a31-best-v3-
 
       - name: 3. Install Build Dependencies & Setup GCC 4.9
         run: |
@@ -32,13 +32,8 @@ jobs:
             git clone --depth=1 --single-branch https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git ~/gcc49
           fi
 
-      - name: 4. Integrate KSUN Legacy + SuSFS Headers + Manual Hooks + Manager Sync
+      - name: 4. Integrate KSUN Legacy + SuSFS Headers + Forced Linker + Manager Sync
         run: |
-          rm -f /tmp/susfs_kconfig.txt
-          if [ -f drivers/kernelsu/Kconfig ] && grep -q "KSU_SUSFS" drivers/kernelsu/Kconfig; then
-            awk '/config KSU_SUSFS/,0' drivers/kernelsu/Kconfig | sed '/^endmenu/d' > /tmp/susfs_kconfig.txt
-          fi
-
           # Gunakan cabang legacy KernelSU-Next (khusus kernel 4.14 non-GKI + SuSFS)
           rm -rf drivers/kernelsu KernelSU-Next
           if ! git clone --depth=1 --branch legacy-susfs https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next 2>/dev/null; then
@@ -51,7 +46,6 @@ jobs:
           SUSFS_DEF=$(find drivers/kernelsu KernelSU-Next -name "susfs_def.h" | head -n 1)
           if [ -n "$SUSFS_DEF" ]; then
             cp -f "$SUSFS_DEF" include/linux/susfs_def.h
-            echo "Copied susfs_def.h from $SUSFS_DEF"
           elif [ ! -f include/linux/susfs_def.h ]; then
             git clone --depth=1 --branch kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu || true
             find /tmp/susfs4ksu -name "susfs*.h" -exec cp -f {} include/linux/ \;
@@ -64,15 +58,20 @@ jobs:
             sed -i 's|#include <linux/static_call.h>|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|g' {} +
           python3 -c 'import glob, re; [open(p, "w").write(re.sub(r"\baccess_ok\(\s*([^,()]+(?:\([^()]*\)[^,()]*)*),\s*([^,()]+(?:\([^()]*\)[^,()]*)*)\)", r"access_ok(VERIFY_WRITE, \1, \2)", open(p).read())) for p in glob.glob("drivers/kernelsu/**/*.[ch]", recursive=True)]'
 
-          # Pastikan Kconfig bebas dependensi KPROBES & menyertakan menu SuSFS
-          sed -i '/depends on KPROBES/d' drivers/kernelsu/Kconfig
-          if ! grep -rn "config KSU_SUSFS" drivers/kernelsu/Kconfig fs/ >/dev/null 2>&1; then
-            if [ -s /tmp/susfs_kconfig.txt ]; then
-              sed -i '/endmenu/e cat /tmp/susfs_kconfig.txt' drivers/kernelsu/Kconfig
-            else
-              cat << 'KCFG' >> drivers/kernelsu/Kconfig
-
-          menu "KernelSU - SUSFS"
+          # Buat Kconfig bersih yang langsung menyalakan KSU, MANUAL_HOOK, dan seluruh opsi SUSFS
+          cat << 'KCFG' > drivers/kernelsu/Kconfig
+          menu "KernelSU"
+          config KSU
+              bool "KernelSU function support"
+              default y
+          config KSU_DEBUG
+              bool "KernelSU debug mode"
+              depends on KSU
+              default n
+          config KSU_MANUAL_HOOK
+              bool "KernelSU manual hook mode"
+              depends on KSU
+              default y
           config KSU_SUSFS
               bool "KernelSU addon - SUSFS"
               depends on KSU
@@ -123,12 +122,13 @@ jobs:
               default y
           endmenu
           KCFG
-            fi
-          fi
 
-          # Paksa mode Manual Hook pada seluruh subdirektori drivers/kernelsu
+          # Paksa Kbuild mengompilasi dan menautkan seluruh objek drivers/kernelsu ke vmlinux
+          sed -i '/kernelsu/d' drivers/Makefile
+          sed -i '1i obj-y += kernelsu/' drivers/Makefile
+          find drivers/kernelsu -name "Makefile" -exec sed -i 's/obj-\$(CONFIG_KSU)/obj-y/g' {} +
           sed -i '/KSU_KPROBES_HOOK/d' drivers/kernelsu/Makefile
-          sed -i '1i subdir-ccflags-y += -DCONFIG_KSU=1 -DCONFIG_KSU_MANUAL_HOOK=1' drivers/kernelsu/Makefile
+          sed -i '1i subdir-ccflags-y += -DCONFIG_KSU=1 -DCONFIG_KSU_MANUAL_HOOK=1 -DCONFIG_KSU_SUSFS=1' drivers/kernelsu/Makefile
 
           # Suntikkan seluruh Manual Inline Hooks (reboot, exec, open, read_write, stat, input) jika belum ada
           python3 - << 'PYEOF'
