@@ -179,10 +179,14 @@ jobs:
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/ 2>/dev/null || cp out/arch/arm64/boot/Image.gz AnyKernel3/ 2>/dev/null || cp out/arch/arm64/boot/Image AnyKernel3/
 
-          # Unduh Manager APK resmi v1.1.1 & ekstrak binary ksud langsung dari dalamnya (anti-404)
+          # Unduh Manager APK resmi v1.1.1 & cari lokasi binary ksud di dalamnya secara otomatis
           curl -fL "https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v1.1.1/KernelSU_Next_v1.1.1_12851-release.apk" -o KernelSU_Next_v1.1.1_Manager.apk
-          unzip -p KernelSU_Next_v1.1.1_Manager.apk lib/arm64-v8a/libksud.so > AnyKernel3/ksud
-          chmod 755 AnyKernel3/ksud
+          KSUD_ENTRY=$(unzip -Z1 KernelSU_Next_v1.1.1_Manager.apk | grep -E '(arm64.*ksud|assets/.*ksud)' | head -n 1 || true)
+          if [ -n "$KSUD_ENTRY" ]; then
+            echo "Found ksud in APK at: $KSUD_ENTRY"
+            unzip -p KernelSU_Next_v1.1.1_Manager.apk "$KSUD_ENTRY" > AnyKernel3/ksud
+            chmod 755 AnyKernel3/ksud
+          fi
 
           cat << 'EOF' > AnyKernel3/anykernel.sh
           properties() { '
@@ -212,14 +216,16 @@ jobs:
 
           mount /data 2>/dev/null
           if [ -d /data/adb ]; then
-            ui_print "- Updating /data/adb/ksud to official v1.1.1..."
-            mkdir -p /data/adb/ksu/bin 2>/dev/null
-            cp -f $home/ksud /data/adb/ksud 2>/dev/null
-            cp -f $home/ksud /data/adb/ksu/bin/ksud 2>/dev/null
-            chmod 755 /data/adb/ksud /data/adb/ksu/bin/ksud 2>/dev/null
-            chown 0:0 /data/adb/ksud /data/adb/ksu/bin/ksud 2>/dev/null
-            chcon u:object_r:ksud_exec:s0 /data/adb/ksud 2>/dev/null || chcon u:object_r:system_file:s0 /data/adb/ksud 2>/dev/null
-            chcon u:object_r:ksud_exec:s0 /data/adb/ksu/bin/ksud 2>/dev/null || chcon u:object_r:system_file:s0 /data/adb/ksu/bin/ksud 2>/dev/null
+            if [ -f "$home/ksud" ]; then
+              ui_print "- Updating /data/adb/ksud to official v1.1.1..."
+              mkdir -p /data/adb/ksu/bin 2>/dev/null
+              cp -f $home/ksud /data/adb/ksud 2>/dev/null
+              cp -f $home/ksud /data/adb/ksu/bin/ksud 2>/dev/null
+              chmod 755 /data/adb/ksud /data/adb/ksu/bin/ksud 2>/dev/null
+              chown 0:0 /data/adb/ksud /data/adb/ksu/bin/ksud 2>/dev/null
+              chcon u:object_r:ksud_exec:s0 /data/adb/ksud 2>/dev/null || chcon u:object_r:system_file:s0 /data/adb/ksud 2>/dev/null
+              chcon u:object_r:ksud_exec:s0 /data/adb/ksu/bin/ksud 2>/dev/null || chcon u:object_r:system_file:s0 /data/adb/ksu/bin/ksud 2>/dev/null
+            fi
             rm -f /data/adb/ksud.sock /data/adb/ksu/ksud.sock 2>/dev/null
             rm -f /data/adb/zygisksu/.abort_msg /data/adb/zygisksu/hook_status 2>/dev/null
             mkdir -p /data/adb/service.d 2>/dev/null
