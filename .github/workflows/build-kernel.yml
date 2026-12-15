@@ -20,9 +20,9 @@ jobs:
           path: |
             ~/.ccache
             ~/gcc49
-          key: zareth-a31-kyy-v7-${{ github.sha }}
+          key: zareth-a31-kyy-v8-${{ github.sha }}
           restore-keys: |
-            zareth-a31-kyy-v7-
+            zareth-a31-kyy-v8-
 
       - name: 3. Install Build Dependencies & Setup GCC 4.9
         run: |
@@ -32,7 +32,7 @@ jobs:
             git clone --depth=1 --single-branch https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git ~/gcc49
           fi
 
-      - name: 4. Integrate KSUN v1.1.1 (Clean Kconfig) + SuSFS + Manual Hooks
+      - name: 4. Integrate KSUN v1.1.1 (Manual Hook Mode) + SuSFS + Inline Hooks
         run: |
           # Simpan definisi Kconfig SuSFS dari source Zareth sebelum mengganti drivers/kernelsu
           rm -f /tmp/susfs_kconfig.txt
@@ -53,8 +53,10 @@ jobs:
           mkdir -p drivers/kernelsu
           cp -r KernelSU-Next/kernel/* drivers/kernelsu/
 
-          # Hapus HANYA depends on KPROBES agar tidak terjadi circular dependency
+          # Hapus depends on KPROBES dan paksa mode Manual Hook di Kconfig & Makefile KSUN
           sed -i '/depends on KPROBES/d' drivers/kernelsu/Kconfig
+          sed -i '/KSU_KPROBES_HOOK/d' drivers/kernelsu/Makefile
+          printf "\nccflags-y += -DCONFIG_KSU_MANUAL_HOOK=1\n" >> drivers/kernelsu/Makefile
 
           # Sisipkan kembali definisi Kconfig SuSFS dari Zareth sebelum endmenu
           if [ -s /tmp/susfs_kconfig.txt ] && ! grep -q "KSU_SUSFS" drivers/kernelsu/Kconfig; then
@@ -174,6 +176,7 @@ jobs:
             -e CONFIG_SECURITY_SELINUX \
             -d CONFIG_SECURITY_SELINUX_DEVELOP \
             -e CONFIG_KSU \
+            -e CONFIG_KSU_MANUAL_HOOK \
             -d CONFIG_KSU_KPROBES_HOOK \
             -d CONFIG_KPROBES \
             -d CONFIG_KPROBE_EVENTS \
