@@ -7,12 +7,11 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: 1. Checkout Zareth Kernel Source + Submodules (hpbzareth/SM-A315F)
+      - name: 1. Checkout Zareth Kernel Source (hpbzareth/SM-A315F)
         uses: actions/checkout@v4
         with:
           repository: hpbzareth/SM-A315F
           ref: main
-          submodules: recursive
           fetch-depth: 1
 
       - name: 2. Cache CCache & GCC Toolchain
@@ -21,9 +20,9 @@ jobs:
           path: |
             ~/.ccache
             ~/gcc49
-          key: zareth-a31-native-v2-${{ github.sha }}
+          key: zareth-a31-native-v3-${{ github.sha }}
           restore-keys: |
-            zareth-a31-native-v2-
+            zareth-a31-native-v3-
 
       - name: 3. Install Build Dependencies & Setup GCC 4.9
         run: |
@@ -33,15 +32,69 @@ jobs:
             git clone --depth=1 --single-branch https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git ~/gcc49
           fi
 
-      - name: 4. Verify drivers/kernelsu & Sync Official KSUN v1.0.5 Manager Signature
+      - name: 4. Setup KSUN v1.0.5 + SuSFS Kconfig + Sync Manager Signature
         run: |
-          # Fallback jika submodule KernelSU-Next di repo sumber kosong/broken symlink
-          if [ ! -f drivers/kernelsu/Kconfig ]; then
-            echo "Submodule kosong, mengunduh KernelSU-Next v1.0.5..."
-            rm -rf drivers/kernelsu KernelSU-Next
-            git clone --depth=1 --branch v1.0.5 https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
-            mkdir -p drivers/kernelsu
-            cp -r KernelSU-Next/kernel/* drivers/kernelsu/
+          # Hapus symlink/folder kosong KernelSU-Next & drivers/kernelsu lalu isi dengan rilis v1.0.5
+          rm -rf drivers/kernelsu KernelSU-Next
+          git clone --depth=1 --branch v1.0.5 https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          mkdir -p drivers/kernelsu
+          cp -r KernelSU-Next/kernel/* drivers/kernelsu/
+
+          # Pastikan definisi Kconfig SuSFS tersedia agar tidak terhapus oleh olddefconfig
+          if ! grep -rn "config KSU_SUSFS" fs/ drivers/ >/dev/null 2>&1; then
+            cat << 'KCFG' >> drivers/kernelsu/Kconfig
+
+          menu "KernelSU - SUSFS"
+          config KSU_SUSFS
+              bool "KernelSU addon - SUSFS"
+              depends on KSU
+              default y
+          config KSU_SUSFS_SUS_PATH
+              bool "Enable SUS_PATH"
+              depends on KSU_SUSFS
+              default y
+          config KSU_SUSFS_SUS_MOUNT
+              bool "Enable SUS_MOUNT"
+              depends on KSU_SUSFS
+              default y
+          config KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
+              bool "Enable AUTO_ADD_SUS_KSU_DEFAULT_MOUNT"
+              depends on KSU_SUSFS_SUS_MOUNT
+              default y
+          config KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
+              bool "Enable AUTO_ADD_SUS_BIND_MOUNT"
+              depends on KSU_SUSFS_SUS_MOUNT
+              default y
+          config KSU_SUSFS_SUS_KSTAT
+              bool "Enable SUS_KSTAT"
+              depends on KSU_SUSFS
+              default y
+          config KSU_SUSFS_TRY_UMOUNT
+              bool "Enable TRY_UMOUNT"
+              depends on KSU_SUSFS
+              default y
+          config KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
+              bool "Enable AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT"
+              depends on KSU_SUSFS_TRY_UMOUNT
+              default y
+          config KSU_SUSFS_SPOOF_UNAME
+              bool "Enable SPOOF_UNAME"
+              depends on KSU_SUSFS
+              default y
+          config KSU_SUSFS_ENABLE_LOG
+              bool "Enable ENABLE_LOG"
+              depends on KSU_SUSFS
+              default y
+          config KSU_SUSFS_OPEN_REDIRECT
+              bool "Enable OPEN_REDIRECT"
+              depends on KSU_SUSFS
+              default y
+          config KSU_SUSFS_SUS_MAP
+              bool "Enable SUS_MAP"
+              depends on KSU_SUSFS
+              default y
+          endmenu
+          KCFG
           fi
 
           # Unduh APK Manager resmi v1.0.5 via GitHub Releases API
